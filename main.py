@@ -1,10 +1,11 @@
-
 import os
-import time
+import re
 import json
 import html
+import time
 import requests
 import feedparser
+from datetime import datetime, timezone
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = "@AkharinKhabarIran1"
@@ -20,25 +21,33 @@ FEEDS = {
 }
 
 SEEN_FILE = "seen.json"
+MAX_SEEN = 3000
 
-def load_seen():
+
+def load_state():
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    except:
-        return set()
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"initialized": False, "seen": []}
 
-def save_seen(seen):
+
+def save_state(state):
+    state["seen"] = state["seen"][-MAX_SEEN:]
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(seen)[-3000:], f, ensure_ascii=False)
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def clean_text(value):
+    value = re.sub(r"<[^>]+>", " ", value or "")
+    value = html.unescape(value)
+    return " ".join(value.split())[:500]
+
 
 def send_news(source, entry):
     title = html.escape(entry.get("title", "خبر جدید"))
     link = entry.get("link", "")
-    summary = entry.get("summary", "")
-    summary = html.escape(
-        " ".join(summary.split())[:350]
-    )
+    summary = html.escape(clean_text(entry.get("summary", "")))
 
     message = (
         f"📰 <b>{title}</b>\n\n"
@@ -58,36 +67,81 @@ def send_news(source, entry):
         },
         timeout=30
     )
+
     response.raise_for_status()
+
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError("Telegram rejected the message")
+
 
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError("Bot token is missing")
+        raise RuntimeError("Telegram token is missing")
 
-    seen = load_seen()
+    state = load_state()
+    seen = set(state["seen"])
+    articles = []
+    successful_feeds = 0
 
-    while True:
-        for source, url in FEEDS.items():
-            try:
-                feed = feedparser.parse(url)
+    for source, url in FEEDS.items():
+        try:
+            feed = feedparser.parse(url)
 
-                for entry in reversed(feed.entries[:30]):
-                    link = entry.get("link", "")
-                    if not link or link in seen:
-                        continue
+            if getattr(feed, "bozo", False) and not feed.entries:
+                continue
 
-                    send_news(source, entry)
+            successful_feeds += 1
+
+            for entry in feed.entries[:30]:
+                link = entry.get("link", "").strip()
+
+                if not link:
+                    continue
+
+                if not state["initialized"]:
                     seen.add(link)
-                    save_seen(seen)
-                    print("Published:", source, entry.get("title"))
+                    continue
 
-                    time.sleep(3)
+                if link in seen:
+                    continue
 
-            except Exception as error:
-                print("Error:", source, error)
+                published = entry.get("published_parsed")
+                timestamp = time.mktime(published) if published else 0
 
-        time.sleep(300)
+                articles.append((timestamp, source, entry, link))
+
+        except Exception as error:
+            print("Feed error:", source, error)
+
+    if not state["initialized"]:
+        if successful_feeds:
+            state["initialized"] = True
+            state["seen"] = list(seen)[-MAX_SEEN:]
+            save_state(state)
+            print("Initial setup completed. Old news skipped.")
+        else:
+            raise RuntimeError("All news feeds failed")
+
+        return
+
+    articles.sort(key=lambda item: item[0])
+
+    for timestamp, source, entry, link in articles:
+        try:
+            send_news(source, entry)
+            seen.add(link)
+            print("Published:", source, entry.get("title"))
+
+            time.sleep(2)
+
+        except Exception as error:
+            print("Publish error:", error)
+            break
+
+    state["seen"] = list(seen)[-MAX_SEEN:]
+    save_state(state)
+
 
 if __name__ == "__main__":
     main()
-  
