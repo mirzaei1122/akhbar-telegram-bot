@@ -30,6 +30,9 @@ jobs:
 
       - name: Run Telegram bot
         run: python main.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
       - name: Save news history
         run: |
